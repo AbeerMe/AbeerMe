@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "newswave"
+version = "1.0.0"
+description = "NewsWave: news-driven momentum paper-trading system (Alpaca PAPER only)"
+requires-python = ">=3.12"
+dependencies = [
+    "alpaca-py",
+    "anthropic",
+    "sqlalchemy>=2",
+    "websockets",
+    "fastapi",
+    "uvicorn",
+    "pydantic>=2",
+    "python-dotenv",
+    "structlog",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "pytest-asyncio", "httpx"]
+
+[tool.setuptools.packages.find]
+include = ["newswave*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = ["error"]
