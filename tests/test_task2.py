@@ -15,6 +15,8 @@ from newswave.news.stream import NewsStream, parse_ts
 from newswave.streams.ws import ResilientWebSocket
 
 T0 = datetime(2026, 1, 5, 14, 3, tzinfo=UTC)
+KEY, SECRET = "AKTESTKEY123", "sEcReTvAlUe456"
+SUBACK = json.dumps([{"T": "subscription", "trades": ["A"]}])
 AUTHED = json.dumps([{"T": "success", "msg": "authenticated"}])
 CONNECTED = json.dumps([{"T": "success", "msg": "connected"}])
 
@@ -77,7 +79,7 @@ def make_ws(connector, on_message, sleeps=None, **kw):
 
     state = {"subs": ["A"]}
     ws = ResilientWebSocket(
-        "wss://x/test", lambda: {"action": "auth", "key": "K", "secret": "S"},
+        "wss://x/test", lambda: {"action": "auth", "key": KEY, "secret": SECRET},
         lambda: {"action": "subscribe", "trades": list(state["subs"])}, on_message,
         connect=connector, sleep=fake_sleep, jitter=0, **kw)
     ws.state = state
@@ -103,7 +105,7 @@ async def test_auth_then_subscribe_then_dispatch():
     ws = make_ws(Connector(c), on_msg)
     ws.start()
     await wait_for(lambda: got)
-    assert c.sent[0] == {"action": "auth", "key": "K", "secret": "S"}
+    assert c.sent[0] == {"action": "auth", "key": KEY, "secret": SECRET}
     assert c.sent[1] == {"action": "subscribe", "trades": ["A"]}
     assert got == [{"T": "t", "S": "A", "p": 1.0}]  # control messages not forwarded
     assert ws.is_ready
@@ -115,16 +117,16 @@ async def test_reconnect_backoff_resubscribe_from_current_state():
     async def on_msg(m):
         pass
 
-    c1 = FakeConn([AUTHED, None])
-    c2 = FakeConn([AUTHED, None])
-    c3 = FakeConn([AUTHED])
+    c1 = FakeConn([AUTHED, SUBACK, None])
+    c2 = FakeConn([AUTHED, SUBACK, None])
+    c3 = FakeConn([AUTHED, SUBACK])
     sleeps: list[float] = []
     ws = make_ws(Connector(c1, c2, c3), on_msg, sleeps)
     ws.state["subs"] = ["A"]
     ws.start()
     await wait_for(lambda: len(c3.sent) == 2)
     assert ws.connect_count == 3
-    # authenticated each time resets backoff -> 1s each
+    # subscription ack each time resets backoff -> 1s each
     assert sleeps[:2] == [1.0, 1.0]
     for c in (c1, c2, c3):
         assert [m["action"] for m in c.sent] == ["auth", "subscribe"]
@@ -181,6 +183,35 @@ def test_backoff_jitter_bounded():
         base = min(60, 2 ** i)
         d = ws.backoff_delay(i)
         assert 0.75 * base <= d <= min(60, 1.25 * base)
+
+
+async def test_auth_then_subscribe_error_keeps_growing_backoff():
+    async def on_msg(m):
+        pass
+
+    err = json.dumps([{"T": "error", "code": 406, "msg": "connection limit exceeded"}])
+    cs = [FakeConn([AUTHED, err]) for _ in range(3)] + [FakeConn([AUTHED, SUBACK])]
+    sleeps: list[float] = []
+    ws = make_ws(Connector(*cs), on_msg, sleeps)
+    ws.start()
+    await wait_for(lambda: ws.connect_count == 4)
+    assert sleeps[:3] == [1, 2, 4]
+    await ws.stop()
+
+
+async def test_backoff_reset_after_healthy_period():
+    async def on_msg(m):
+        pass
+
+    fail = FakeConn([AUTHED, json.dumps([{"T": "error", "code": 500, "msg": "x"}])])
+    healthy = FakeConn([AUTHED, json.dumps([{"T": "t"}]), None])  # no sub ack, but data flows
+    last = FakeConn([AUTHED])
+    sleeps: list[float] = []
+    ws = make_ws(Connector(fail, healthy, last), on_msg, sleeps, healthy_seconds=0.0)
+    ws.start()
+    await wait_for(lambda: ws.connect_count == 3)
+    assert sleeps[:2] == [1, 1]  # healthy connection reset the counter
+    await ws.stop()
 
 
 async def test_error_406_backs_off_and_does_not_reset():
@@ -249,7 +280,7 @@ async def test_secrets_not_logged(capsys):
     await wait_for(lambda: ws.connect_count == 2)
     await ws.stop()
     out = capsys.readouterr().out
-    assert "auth failed" in out and '"K"' not in out and "secret" not in out.lower()
+    assert "auth failed" in out and KEY not in out and SECRET not in out
 
 
 async def test_stop_interrupts_backoff_sleep():
@@ -360,11 +391,50 @@ def dd(repo):
 
 def test_layer1_in_memory_and_db(dd):
     d, r, _ = dd
-    assert d.check(ev(1), "NVDA", None) is None
-    assert d.check(ev(1), "NVDA", None) == RejectReason.DUPLICATE_NEWS
+    assert d.check_article(ev(1)) is None
+    assert d.check_article(ev(1)) == RejectReason.DUPLICATE_NEWS
     r.insert_news(ev(2))  # persisted earlier (e.g. before restart)
-    assert d.check(ev(2), "NVDA", None) == RejectReason.DUPLICATE_NEWS
-    assert d.check(ev(3), "NVDA", None) is None
+    assert d.check_article(ev(2)) == RejectReason.DUPLICATE_NEWS
+    assert d.check_article(ev(3)) is None
+
+
+def test_layer1_pass_then_layer2_without_catalyst_passes(dd):
+    d, _, _ = dd
+    e = ev(1)
+    assert d.check_article(e) is None
+    assert d.check_ticker(e, "NVDA", None) is None
+    assert d.check_ticker(e, "NVDA", "") is None
+    # headline check still runs with no catalyst label
+    assert d.check_ticker(ev(2, "NVDA raises guidance again"), "NVDA", None) \
+        == RejectReason.DUPLICATE_NEWS
+
+
+def test_layer2_state_survives_restart(dd):
+    d, r, clock = dd
+    first = ev(1, "NVDA raises full-year guidance on AI demand")
+    r.insert_news(first)
+    assert d.check_ticker(first, "NVDA", "guidance_raise") is None
+    d.mark_traded_catalyst("NVDA", "guidance_raise", clock.now())
+    clock.advance(timedelta(minutes=10))
+    d2 = NewsDeduplicator(r, clock, 60)  # "restart": new instance, same DB
+    assert d2.check_ticker(ev(2, "totally unrelated words here"), "NVDA", "Guidance_Raise") \
+        == RejectReason.DUPLICATE_NEWS
+    d3 = NewsDeduplicator(r, clock, 60)
+    similar = ev(3, "NVDA raises full year guidance on AI demand today")
+    assert d3.check_ticker(similar, "NVDA", None) == RejectReason.DUPLICATE_NEWS
+    assert d3.check_ticker(similar, "AMD", None) is None
+    clock.advance(timedelta(minutes=51))  # past cooldown
+    d4 = NewsDeduplicator(r, clock, 60)
+    assert d4.check_ticker(similar, "NVDA", "guidance_raise") is None
+
+
+def test_state_pruned(dd):
+    d, _, clock = dd
+    d.check_ticker(ev(1, "aaa bbb ccc"), "NVDA", "x")
+    d.mark_traded_catalyst("NVDA", "x", clock.now())
+    clock.advance(timedelta(minutes=61))
+    d.check_ticker(ev(2, "ddd eee fff"), "NVDA", None)
+    assert d._catalysts == {} and len(d._headlines["NVDA"]) == 1
 
 
 def test_layer1_lru_eviction_falls_back_to_db(dd):
@@ -378,16 +448,16 @@ def test_layer1_lru_eviction_falls_back_to_db(dd):
 
 def test_layer2_catalyst_cooldown_and_expiry(dd):
     d, _, clock = dd
-    assert d.check(ev(1, "Alpha unique words"), "NVDA", "guidance_raise") is None
+    assert d.check_ticker(ev(1, "Alpha unique words"), "NVDA", "guidance_raise") is None
     d.mark_traded_catalyst("NVDA", "guidance_raise", clock.now())
     other = ev(2, "completely different headline here")
-    assert d.check(other, "NVDA", "Guidance_Raise") == RejectReason.DUPLICATE_NEWS
-    assert d.check(other, "AMD", "guidance_raise") is None  # other symbol
-    assert d.check(other, "NVDA", "buyback") is None  # other catalyst
+    assert d.check_ticker(other, "NVDA", "Guidance_Raise") == RejectReason.DUPLICATE_NEWS
+    assert d.check_ticker(other, "AMD", "guidance_raise") is None  # other symbol
+    assert d.check_ticker(other, "NVDA", "buyback") is None  # other catalyst
     clock.advance(timedelta(minutes=59, seconds=59))
-    assert d.check(ev(3, "zzz yyy xxx"), "NVDA", "guidance_raise") == RejectReason.DUPLICATE_NEWS
+    assert d.check_ticker(ev(3, "zzz yyy xxx"), "NVDA", "guidance_raise") == RejectReason.DUPLICATE_NEWS
     clock.advance(1)
-    assert d.check(ev(4, "qqq www eee"), "NVDA", "guidance_raise") is None
+    assert d.check_ticker(ev(4, "qqq www eee"), "NVDA", "guidance_raise") is None
 
 
 def test_layer2_similar_headline_and_expiry(dd):

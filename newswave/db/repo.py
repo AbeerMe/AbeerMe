@@ -111,6 +111,18 @@ class Repository:
         with self.engine.connect() as conn:
             return [_row(r) for r in conn.execute(q).mappings()]
 
+    def fetch_since(
+        self, table: str, column: str, since: datetime, **filters: Any,
+    ) -> list[dict[str, Any]]:
+        """Rows whose ISO-text timestamp `column` is >= since (UTC ISO strings sort correctly)."""
+        t = self._table(table)
+        q = select(t).where(t.c[column] >= iso(since))
+        for k, v in filters.items():
+            v = _coerce(v)
+            q = q.where(t.c[k].is_(None) if v is None else t.c[k] == v)
+        with self.engine.connect() as conn:
+            return [_row(r) for r in conn.execute(q).mappings()]
+
     # ---- focused helpers ----
     def insert_news(self, ev: NewsEvent) -> bool:
         """Persist a news event. Returns False (and writes nothing) if article_id already exists."""

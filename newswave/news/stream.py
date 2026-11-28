@@ -54,6 +54,8 @@ class NewsStream:
         connect: ConnectFactory | None = None,
         **ws_kwargs: Any,
     ) -> None:
+        # NOTE: on_news runs inline in the websocket read loop and must not block (do the work
+        # elsewhere, e.g. enqueue onto an asyncio.Queue); a slow callback stalls the stream.
         self.settings = settings
         self.on_news = on_news
         self.clock: Clock = clock or SystemClock()

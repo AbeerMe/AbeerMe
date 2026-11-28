@@ -69,6 +69,7 @@ class ResilientWebSocket:
         jitter: float = 0.1,
         stale_timeout: float | None = 90.0,
         auth_timeout: float = 10.0,
+        healthy_seconds: float = 30.0,
         sleep: Callable[[float], Awaitable[None]] | None = None,
         rng: random.Random | None = None,
     ) -> None:
@@ -84,6 +85,8 @@ class ResilientWebSocket:
         self.jitter = jitter
         self.stale_timeout = stale_timeout
         self.auth_timeout = auth_timeout
+        self.healthy_seconds = healthy_seconds
+        self._ready_at: float | None = None
         self._sleep = sleep or self._interruptible_sleep
         self._rng = rng or random.Random()
         self._log = get_logger(f"newswave.ws.{name}")
@@ -154,7 +157,9 @@ class ResilientWebSocket:
                     break
                 self._log.warning("connection_failed", error=str(exc) or repr(exc))
             finally:
+                self._maybe_reset(asyncio.get_running_loop().time())  # long-healthy then dropped
                 self._ready = False
+                self._ready_at = None
                 await self._close_conn()
             if self._stop.is_set():
                 break
@@ -214,20 +219,27 @@ class ResilientWebSocket:
                     self._log.info("control", msg=text)
                     if text == "authenticated" and not authenticated:
                         authenticated = True
-                        self._attempt = 0
                         await self._send_factory(conn, self._subscribe_factory)
                         self._ready = True
+                        self._ready_at = loop.time()
                 elif kind == "error":
                     code, text = msg.get("code"), str(msg.get("msg", ""))
                     self._log.error("stream_error", code=code, msg=text)
                     raise StreamError(code if isinstance(code, int) else None, text)
                 elif kind == "subscription":
+                    self._attempt = 0  # subscription acked: the connection is really usable
                     self._log.info("subscriptions", **{k: v for k, v in msg.items() if k != "T"})
                 else:
+                    self._maybe_reset(loop.time())
                     try:
                         await self._on_message(msg)
                     except Exception as exc:  # noqa: BLE001 - handler bugs must not kill the stream
                         self._log.error("on_message_failed", error=repr(exc))
+
+    def _maybe_reset(self, now: float) -> None:
+        """Reset backoff once the connection has stayed healthy for `healthy_seconds`."""
+        if self._ready_at is not None and now - self._ready_at >= self.healthy_seconds:
+            self._attempt = 0
 
     def _decode(self, raw: str | bytes) -> list[Message]:
         try:
