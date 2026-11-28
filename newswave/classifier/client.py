@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -33,6 +34,8 @@ SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+CACHE_SIZE = 5000
+DEFAULT_TIMEOUT_S = 20.0
 MAX_ATTEMPTS = 3
 BACKOFF_BASE_S = 1.0
 
@@ -47,48 +50,76 @@ def _retryable(exc: Exception) -> bool:
     return False
 
 
+def default_client_factory(timeout: float = DEFAULT_TIMEOUT_S) -> Callable[[], Any]:
+    """Real client: bounded timeout, no SDK-internal retries (outer loop is the only retry layer)."""
+
+    def factory() -> Any:
+        return anthropic.AsyncAnthropic(timeout=timeout, max_retries=0)
+
+    return factory
+
+
 class NewsClassifier:
     def __init__(
         self,
-        api_client_factory: Callable[[], Any] = anthropic.AsyncAnthropic,
+        api_client_factory: Callable[[], Any] | None = None,
         model: str = MODEL,
         effort: str = "medium",
         sleep: Callable[[float], Awaitable[None]] | None = None,
         max_content_chars: int = 2000,
+        timeout: float = DEFAULT_TIMEOUT_S,
+        cache_size: int = CACHE_SIZE,
     ) -> None:
-        self._factory = api_client_factory
+        self._factory = api_client_factory or default_client_factory(timeout)
         self._client: Any = None
         self.model = model
         self.effort = effort
         self._sleep = sleep or asyncio.sleep
         self._max_content_chars = max_content_chars
-        self._cache: dict[tuple[int, str], Classification] = {}
+        self._cache: OrderedDict[tuple[int, str], Classification] = OrderedDict()
+        self._cache_size = cache_size
+        self._inflight: dict[tuple[int, str], asyncio.Task[Classification]] = {}
 
     def _get_client(self) -> Any:
         if self._client is None:
             self._client = self._factory()
         return self._client
 
-    def _failsafe(self, reason: str, raw: str, latency_ms: int) -> Classification:
+    def _failsafe(self, error: str, raw: str, latency_ms: int) -> Classification:
         return Classification(
             direction=Direction.NEUTRAL,
             confidence=0.0,
             material=False,
             catalyst="error",
-            reason=reason,
+            reason=error,
             raw=raw,
             model=self.model,
             latency_ms=latency_ms,
+            error=error,
         )
 
     async def classify(self, ticker: str, event: NewsEvent) -> Classification:
         key = (event.article_id, ticker)
         cached = self._cache.get(key)
         if cached is not None:
+            self._cache.move_to_end(key)
             return cached
-        result = await self._classify_uncached(ticker, event)
-        self._cache[key] = result
-        return result
+        task = self._inflight.get(key)
+        if task is None:
+            task = asyncio.ensure_future(self._classify_uncached(ticker, event))
+            self._inflight[key] = task
+            task.add_done_callback(lambda t, k=key: self._finish(k, t))
+        return await asyncio.shield(task)
+
+    def _finish(self, key: tuple[int, str], task: asyncio.Task[Classification]) -> None:
+        self._inflight.pop(key, None)
+        if task.cancelled() or task.exception() is not None:
+            return
+        result = task.result()
+        if result.error is None:  # cache successes only
+            self._cache[key] = result
+            while len(self._cache) > self._cache_size:
+                self._cache.popitem(last=False)
 
     async def _classify_uncached(self, ticker: str, event: NewsEvent) -> Classification:
         user_msg = build_user_message(
@@ -103,7 +134,7 @@ class NewsClassifier:
             client = self._get_client()
         except Exception as exc:  # noqa: BLE001 - fail-safe by design
             log.error("classifier_client_init_failed", error=type(exc).__name__)
-            return self._failsafe(f"client init failed: {type(exc).__name__}", "", elapsed())
+            return self._failsafe(f"client_init:{type(exc).__name__}", "", elapsed())
 
         response = None
         last_exc: Exception | None = None
@@ -134,7 +165,7 @@ class NewsClassifier:
                 ticker=ticker,
                 error=type(last_exc).__name__,
             )
-            return self._failsafe(f"api error: {type(last_exc).__name__}", "", elapsed())
+            return self._failsafe(f"api_error:{type(last_exc).__name__}", "", elapsed())
 
         stop = getattr(response, "stop_reason", None)
         text = ""
@@ -144,12 +175,12 @@ class NewsClassifier:
                 break
 
         if stop in ("refusal", "max_tokens"):
-            return self._failsafe(f"stop_reason={stop}", text, elapsed())
+            return self._failsafe(str(stop), text, elapsed())
 
         try:
             parsed = parse_classification(text)
         except ClassificationParseError as exc:
-            return self._failsafe(f"parse error: {exc}", text, elapsed())
+            return self._failsafe("parse_error", text, elapsed())
 
         return Classification(
             direction=Direction(parsed["direction"]),

@@ -98,6 +98,7 @@ class Classification:
     raw: str  # raw model output, persisted verbatim
     model: str
     latency_ms: int
+    error: str | None = None  # set on fail-safe classifications (caller records AI_ERROR)
 
 
 @dataclass(frozen=True)

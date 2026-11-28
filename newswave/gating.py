@@ -7,6 +7,8 @@ from newswave.domain import Classification, Direction, RejectReason, Side
 def gate(
     classification: Classification, allow_shorts: bool, min_conf: float
 ) -> tuple[Side | None, RejectReason | None]:
+    if classification.error:
+        return None, RejectReason.AI_ERROR
     d = classification.direction
     if d == Direction.NEUTRAL:
         return None, RejectReason.AI_NEUTRAL
