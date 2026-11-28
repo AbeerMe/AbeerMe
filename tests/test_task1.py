@@ -141,3 +141,27 @@ def test_timeline_persistence(repo):
     assert rows[1]["kind"] == "timeline" and rows[1]["symbol"] == "NVDA" and "article_id" in rows[1]["data"]
     assert rows[0]["ts"] == (T0 + timedelta(seconds=1)).isoformat()
     assert len(tl.recent(1)) == 1
+
+
+# ---- Task 1 review carry-overs ----
+def test_insert_news_duplicate_false_other_integrity_error_raises(repo):
+    from sqlalchemy.exc import IntegrityError
+    assert repo.insert_news(news(7)) is True
+    assert repo.insert_news(news(7)) is False
+    bad = NewsEvent(8, T0, T0, T0, None, "s", "c", ("X",), "b", "u")  # type: ignore[arg-type]
+    with pytest.raises(IntegrityError):
+        repo.insert_news(bad)
+
+
+def test_data_ws_url_host_validated():
+    with pytest.raises(LiveTradingRefused):
+        assert_paper_only(Settings(data_ws_url="wss://evil.example.com/v2/iex"))
+
+
+def test_timeline_data_keys_do_not_collide(repo):
+    import json
+    tl = Timeline(repo, repo.clock)
+    tl.log("NVDA", "msg", ts="x", symbol="y", message="z", event="e")
+    row = tl.recent(1)[0]
+    assert row["message"] == "msg" and row["symbol"] == "NVDA"
+    assert json.loads(row["data"]) == {"ts": "x", "symbol": "y", "message": "z", "event": "e"}

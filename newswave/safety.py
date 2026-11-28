@@ -28,7 +28,7 @@ def assert_paper_only(settings: Any) -> None:
     parsed = urlparse(url)
     if parsed.scheme != "https" or parsed.hostname != PAPER_TRADING_HOST or parsed.port not in (None, 443):
         raise LiveTradingRefused(f"Trading base URL must be {PAPER_TRADING_URL} (got {url!r})")
-    for attr in ("news_ws_url", "data_url"):
+    for attr in ("news_ws_url", "data_ws_url", "data_url"):
         data_url = str(getattr(settings, attr, "") or "")
         if data_url:
             host = urlparse(data_url).hostname

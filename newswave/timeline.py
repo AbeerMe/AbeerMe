@@ -16,12 +16,17 @@ class Timeline:
         self.clock = clock
         self._log = get_logger("newswave.timeline")
 
-    def log(self, symbol: str | None, message: str, **data: Any) -> None:
-        """Persist a timeline line (ts from the injected clock) and emit a structlog line."""
+    def log(self, symbol: str | None, message: str, /, **data: Any) -> None:
+        """Persist a timeline line (ts from the injected clock) and emit a structlog line.
+
+        symbol/message are positional-only so `data` may use any key name.
+        """
         ts = self.clock.now()
         self.repo.insert("system_events", ts=ts, kind=TIMELINE_KIND, symbol=symbol,
                          message=message, data=data or None)
-        self._log.info("timeline", ts=ts.isoformat(), symbol=symbol, message=message, **data)
+        # Extra data is nested so keys like ts/symbol/message/event can never collide.
+        self._log.info("timeline", ts=ts.isoformat(), symbol=symbol, message=message,
+                       data=data or None)
 
     def recent(self, limit: int = 50) -> list[dict[str, Any]]:
         """Most recent timeline rows, newest first. `data` is returned as stored (JSON text)."""

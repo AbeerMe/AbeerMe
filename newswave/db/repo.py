@@ -123,7 +123,9 @@ class Repository:
                 latency_seconds=ev.latency_seconds,
             )
         except IntegrityError:
-            return False
+            if self.fetch("news_events", article_id=ev.article_id, limit=1):
+                return False
+            raise  # some other constraint failed: do not mask it
         return True
 
     def insert_classification(
